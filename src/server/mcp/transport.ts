@@ -14,7 +14,11 @@ import {
 import { getPublicOrigin } from "@/server/mcp/public-origin";
 import { registerOpenSeoMcpTools } from "@/server/mcp/server";
 
-function createOpenSeoMcpServer(readOnlyService = false) {
+function createOpenSeoMcpServer(
+  readOnlyService = false,
+  serviceResearchDailyCap = 0,
+) {
+  const allowBudgetedResearch = readOnlyService && serviceResearchDailyCap > 0;
   const server = new McpServer(
     {
       name: "OpenSEO MCP",
@@ -33,11 +37,13 @@ function createOpenSeoMcpServer(readOnlyService = false) {
     },
     {
       instructions: readOnlyService
-        ? "Read-only service access to explicitly allowed projects. Paid research, refreshes and editing are unavailable."
+        ? allowBudgetedResearch
+          ? `Scoped service access to explicitly allowed projects with a daily cap of ${serviceResearchDailyCap} budgeted research tool calls. Writes, site audits, and backlinks are unavailable.`
+          : "Read-only service access to explicitly allowed projects. Paid research, refreshes and editing are unavailable."
         : "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 2,000 credits.",
     },
   );
-  registerOpenSeoMcpTools(server, readOnlyService);
+  registerOpenSeoMcpTools(server, readOnlyService, allowBudgetedResearch);
 
   return server;
 }
@@ -111,8 +117,11 @@ function handleOpenSeoMcpRequest(
     );
   }
 
+  const authContext = props?.[MCP_AUTH_CONTEXT_PROP];
+  const isService = !!authContext?.serviceProjectIds;
   const server = createOpenSeoMcpServer(
-    !!props?.[MCP_AUTH_CONTEXT_PROP].serviceProjectIds,
+    isService,
+    isService ? (authContext.serviceResearchDailyCap ?? 0) : 0,
   );
   const handler = createMcpHandler(server, {
     route: MCP_ROUTE,

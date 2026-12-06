@@ -174,4 +174,57 @@ describe("Cloudflare MCP service identity", () => {
       "owner@example.com",
     );
   });
+
+  it.each([
+    undefined,
+    "",
+    "   ",
+    "0",
+    "-1",
+    "1.5",
+    "abc",
+    "10px",
+    "501",
+    "99999999999999999999",
+  ])(
+    "keeps budgeted research disabled when MCP_SERVICE_RESEARCH_DAILY_CAP is %j",
+    async (rawCap) => {
+      if (rawCap === undefined) {
+        delete mocks.env.MCP_SERVICE_RESEARCH_DAILY_CAP;
+      } else {
+        mocks.env.MCP_SERVICE_RESEARCH_DAILY_CAP = rawCap;
+      }
+      const { resolveCloudflareMcpContext } = await import("./service-auth");
+      const context = await resolveCloudflareMcpContext(
+        await headers(),
+        "https://open-seo.test",
+      );
+      expect(context).toMatchObject({
+        subject: "service:fixture.access",
+        serviceProjectIds: ["project-1", "project-2"],
+      });
+      expect(context).not.toHaveProperty("serviceResearchDailyCap");
+    },
+  );
+
+  it.each([
+    ["1", 1],
+    [" 25 ", 25],
+    ["500", 500],
+  ])(
+    "parses valid MCP_SERVICE_RESEARCH_DAILY_CAP %j as %d",
+    async (rawCap, expected) => {
+      mocks.env.MCP_SERVICE_RESEARCH_DAILY_CAP = rawCap;
+      const { resolveCloudflareMcpContext } = await import("./service-auth");
+      const context = await resolveCloudflareMcpContext(
+        await headers(),
+        "https://open-seo.test",
+      );
+      expect(context).toMatchObject({
+        subject: "service:fixture.access",
+        serviceProjectIds: ["project-1", "project-2"],
+        serviceResearchDailyCap: expected,
+      });
+    },
+  );
 });

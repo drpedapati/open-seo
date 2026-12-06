@@ -1,4 +1,4 @@
-import { waitUntil } from "cloudflare:workers";
+import { env, waitUntil } from "cloudflare:workers";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import {
   getParseErrorMessage,
@@ -8,7 +8,12 @@ import {
   type ZodRawShapeCompat,
 } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import { AppError, asAppError } from "@/server/lib/errors";
-import { SERVICE_READ_TOOLS } from "@/server/mcp/service-policy";
+import {
+  getServiceResearchCapKey,
+  SERVICE_BUDGETED_RESEARCH_TOOLS,
+  SERVICE_READ_TOOLS,
+  SERVICE_RESEARCH_CAP_TTL_SECONDS,
+} from "@/server/mcp/service-policy";
 import { recordExternalMcpToolCall } from "@/server/features/activation/mcpActivation";
 import { captureServerError, captureServerEvent } from "@/server/lib/posthog";
 import { shouldCaptureAppErrorCode } from "@/shared/error-codes";
@@ -57,6 +62,113 @@ function captureMcpToolCall(
   }
 }
 
+function getResearchCapKv(): Pick<KVNamespace, "get" | "put"> | null {
+  const maybeEnv: unknown = env;
+  if (typeof maybeEnv !== "object" || maybeEnv === null) return null;
+  const maybeKv: unknown = Reflect.get(maybeEnv, "KV");
+  if (typeof maybeKv !== "object" || maybeKv === null) return null;
+  const get: unknown = Reflect.get(maybeKv, "get");
+  const put: unknown = Reflect.get(maybeKv, "put");
+  if (typeof get !== "function" || typeof put !== "function") return null;
+  return env.KV;
+}
+
+function parseResearchCapCounter(raw: unknown): number {
+  if (raw === null) return 0;
+  if (typeof raw !== "string") {
+    throw new AppError(
+      "UPSTREAM_UNAVAILABLE",
+      "Service research cap storage returned an invalid counter",
+    );
+  }
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new AppError(
+      "UPSTREAM_UNAVAILABLE",
+      "Service research cap storage returned an invalid counter",
+    );
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    throw new AppError(
+      "UPSTREAM_UNAVAILABLE",
+      "Service research cap storage returned an invalid counter",
+    );
+  }
+  return parsed;
+}
+
+async function consumeServiceResearchBudget(
+  clientId: string | null,
+  cap: number,
+): Promise<void> {
+  if (!clientId) {
+    throw new AppError("FORBIDDEN");
+  }
+  const kv = getResearchCapKv();
+  if (!kv) {
+    throw new AppError(
+      "UPSTREAM_UNAVAILABLE",
+      "Service research cap storage unavailable",
+    );
+  }
+  const key = getServiceResearchCapKey(clientId);
+  let rawCount: unknown;
+  try {
+    rawCount = await kv.get(key);
+  } catch {
+    throw new AppError(
+      "UPSTREAM_UNAVAILABLE",
+      "Service research cap storage unavailable",
+    );
+  }
+
+  const currentCount = parseResearchCapCounter(rawCount);
+  if (currentCount >= cap) {
+    throw new AppError(
+      "RATE_LIMITED",
+      `Daily service research cap reached (${currentCount}/${cap})`,
+    );
+  }
+
+  try {
+    await kv.put(key, String(currentCount + 1), {
+      expirationTtl: SERVICE_RESEARCH_CAP_TTL_SECONDS,
+    });
+  } catch {
+    throw new AppError(
+      "UPSTREAM_UNAVAILABLE",
+      "Service research cap storage unavailable",
+    );
+  }
+}
+
+async function enforceServiceToolPolicy(
+  toolName: string,
+  args: unknown,
+  auth: ReturnType<typeof getAuth>,
+): Promise<void> {
+  if (!auth.serviceProjectIds) return;
+  if (SERVICE_READ_TOOLS.has(toolName)) return;
+
+  const cap = auth.serviceResearchDailyCap ?? 0;
+  if (cap <= 0 || !SERVICE_BUDGETED_RESEARCH_TOOLS.has(toolName)) {
+    throw new AppError("FORBIDDEN");
+  }
+
+  if (
+    typeof args === "object" &&
+    args !== null &&
+    "projectId" in args &&
+    typeof args.projectId === "string" &&
+    !auth.serviceProjectIds.includes(args.projectId)
+  ) {
+    throw new AppError("FORBIDDEN");
+  }
+
+  await consumeServiceResearchBudget(auth.clientId, cap);
+}
+
 /**
  * Wraps an MCP tool handler so failures reach PostHog. Unlike TanStack server
  * functions (covered by errorHandlingMiddleware), the MCP route has no error
@@ -82,9 +194,7 @@ export function instrumentMcpToolHandler<TArgs>(
     const auth = getAuth(extra);
     // Enforce on invocation too: discovery hints and the tools/list response
     // are not authorization. Unknown future tools are denied by default.
-    if (auth.serviceProjectIds && !SERVICE_READ_TOOLS.has(toolName)) {
-      throw new AppError("FORBIDDEN");
-    }
+    await enforceServiceToolPolicy(toolName, args, auth);
     try {
       const result = await handler(args, extra);
       // The SDK converts an output-schema mismatch into a client-visible

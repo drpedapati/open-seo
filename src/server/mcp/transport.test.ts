@@ -236,6 +236,43 @@ describe("handleSelfHostedOpenSeoMcpRequest", () => {
     expect(registerOpenSeoMcpTools).toHaveBeenCalledWith(
       expect.anything(),
       true,
+      false,
+    );
+  });
+
+  it("enables budgeted research tools on the MCP server only when serviceResearchDailyCap > 0", async () => {
+    selfHostedAuthMocks.resolveCloudflareMcpContext.mockResolvedValue({
+      userId: "owner",
+      userEmail: "owner@example.com",
+      organizationId: "delegated-owner",
+      clientId: "fixture.access",
+      subject: "service:fixture.access",
+      scopes: ["mcp:read"],
+      audience: "https://open-seo.test/mcp",
+      baseUrl: "https://open-seo.test",
+      serviceProjectIds: ["project-1"],
+      serviceResearchDailyCap: 25,
+    });
+    const { handleSelfHostedOpenSeoMcpRequest } = await import("./transport");
+    const { registerOpenSeoMcpTools } = await import("./server");
+    const response = await handleSelfHostedOpenSeoMcpRequest(
+      createMcpRequest(),
+      "cloudflare_access",
+      {},
+      ctx,
+    );
+    const body = transportOptionsSchema.parse(await response.json());
+    expect(
+      body.options.authContext?.props[MCP_AUTH_CONTEXT_PROP],
+    ).toMatchObject({
+      subject: "service:fixture.access",
+      serviceProjectIds: ["project-1"],
+      serviceResearchDailyCap: 25,
+    });
+    expect(registerOpenSeoMcpTools).toHaveBeenCalledWith(
+      expect.anything(),
+      true,
+      true,
     );
   });
 

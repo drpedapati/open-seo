@@ -3,25 +3,54 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { runWithMcpToolAuthContext } from "./context";
-import { SERVICE_READ_TOOLS } from "./service-policy";
+import {
+  SERVICE_BUDGETED_RESEARCH_TOOLS,
+  SERVICE_READ_TOOLS,
+} from "./service-policy";
 
-const mocks = vi.hoisted(() => ({
-  getProjectForOrganization: vi.fn(),
-  listProjects: vi.fn(),
-  getAuditForProject: vi.fn(),
-  getConfigById: vi.fn(),
-  getSavedKeywords: vi.fn(),
-  getConfigsForProject: vi.fn(),
-  paid: vi.fn(() => {
-    throw new Error("Paid provider must not be called");
-  }),
-}));
+const mocks = vi.hoisted(() => {
+  const kvStore = new Map<string, string>();
+  const kvGet = vi.fn(async (key: string) => kvStore.get(key) ?? null);
+  const kvPut = vi.fn(
+    async (
+      key: string,
+      value: string,
+      _options?: { expirationTtl?: number },
+    ) => {
+      kvStore.set(key, value);
+    },
+  );
+  const env: {
+    AUTH_MODE: string;
+    KV?: { get: typeof kvGet; put: typeof kvPut };
+  } = {
+    AUTH_MODE: "cloudflare_access",
+    KV: { get: kvGet, put: kvPut },
+  };
+  return {
+    getProjectForOrganization: vi.fn(),
+    listProjects: vi.fn(),
+    getAuditForProject: vi.fn(),
+    getConfigById: vi.fn(),
+    getSavedKeywords: vi.fn(),
+    getConfigsForProject: vi.fn(),
+    serpLive: vi.fn(),
+    paid: vi.fn((): unknown => {
+      throw new Error("Paid provider must not be called");
+    }),
+    kvStore,
+    kvGet,
+    kvPut,
+    env,
+  };
+});
 vi.mock("cloudflare:workers", () => ({
-  env: { AUTH_MODE: "cloudflare_access" },
+  env: mocks.env,
   waitUntil: vi.fn(),
 }));
 vi.mock("@/server/lib/dataforseo", () => ({
   createDataforseoClient: mocks.paid,
+  fetchKeywordMetricsForList: mocks.paid,
 }));
 vi.mock("@/server/features/projects/services/ProjectService", () => ({
   ProjectService: {
@@ -63,6 +92,27 @@ const context = {
 let client: Client;
 let server: McpServer;
 beforeEach(async () => {
+  mocks.paid.mockReset();
+  mocks.paid.mockImplementation(() => {
+    throw new Error("Paid provider must not be called");
+  });
+  mocks.serpLive.mockReset();
+  mocks.kvStore.clear();
+  mocks.kvGet.mockReset();
+  mocks.kvGet.mockImplementation(
+    async (key: string) => mocks.kvStore.get(key) ?? null,
+  );
+  mocks.kvPut.mockReset();
+  mocks.kvPut.mockImplementation(
+    async (
+      key: string,
+      value: string,
+      _options?: { expirationTtl?: number },
+    ) => {
+      mocks.kvStore.set(key, value);
+    },
+  );
+  mocks.env.KV = { get: mocks.kvGet, put: mocks.kvPut };
   vi.stubGlobal("fetch", mocks.paid);
   mocks.getProjectForOrganization.mockResolvedValue({
     id: "project-1",
@@ -190,4 +240,100 @@ it("scopes nested audit and tracker IDs to the permitted project", async () => {
     projectId: "project-1",
   });
   expect(mocks.paid).not.toHaveBeenCalled();
+});
+
+it("exposes budgeted research tools when cap > 0, enforces KV cap, keeps excluded tools hidden, and fails closed on KV errors", async () => {
+  const { registerOpenSeoMcpTools } = await import("./server");
+  const budgetedServer = new McpServer({ name: "budgeted", version: "1" });
+  registerOpenSeoMcpTools(budgetedServer, true, true);
+  const budgetedClient = new Client({ name: "budgeted", version: "1" });
+  const [ct, st] = InMemoryTransport.createLinkedPair();
+  await Promise.all([budgetedClient.connect(ct), budgetedServer.connect(st)]);
+
+  const budgetedContext = { ...context, serviceResearchDailyCap: 2 };
+  const callBudgeted = (name: string, args: Record<string, unknown> = {}) =>
+    runWithMcpToolAuthContext(budgetedContext, () =>
+      budgetedClient.callTool({ name, arguments: args }),
+    );
+
+  try {
+    const listed = await budgetedClient.listTools();
+    expect(listed.tools.map((tool) => tool.name).toSorted()).toEqual(
+      [...SERVICE_READ_TOOLS, ...SERVICE_BUDGETED_RESEARCH_TOOLS].toSorted(),
+    );
+
+    // Non-allowlisted tools stay hidden and denied even when cap > 0.
+    for (const name of [
+      "save_keywords",
+      "run_site_audit",
+      "get_backlinks_profile",
+      "get_audit_status",
+    ]) {
+      expect(
+        (await callBudgeted(name, { projectId: "project-1" })).isError,
+      ).toBe(true);
+    }
+    expect(mocks.paid).not.toHaveBeenCalled();
+
+    // Budgeted research tool succeeds up to cap and increments KV.
+    mocks.serpLive.mockResolvedValue([
+      {
+        type: "organic",
+        rank_absolute: 1,
+        title: "Result",
+        url: "https://example.com",
+        domain: "example.com",
+        description: "Snippet",
+      },
+    ]);
+    mocks.paid.mockImplementation(() => ({
+      serp: { live: mocks.serpLive },
+    }));
+
+    const serpArgs = {
+      projectId: "project-1",
+      queries: [{ keyword: "pediatric neuropsychology" }],
+    };
+    const first = await callBudgeted("get_serp_results", serpArgs);
+    const second = await callBudgeted("get_serp_results", serpArgs);
+    expect(first.isError).not.toBe(true);
+    expect(second.isError).not.toBe(true);
+    expect(mocks.serpLive).toHaveBeenCalledTimes(2);
+
+    const expectedKey = `mcp:service:research-cap:fixture.access:${new Date().toISOString().slice(0, 10)}`;
+    expect(mocks.kvPut).toHaveBeenNthCalledWith(1, expectedKey, "1", {
+      expirationTtl: 172_800,
+    });
+    expect(mocks.kvPut).toHaveBeenNthCalledWith(2, expectedKey, "2", {
+      expirationTtl: 172_800,
+    });
+
+    // Third call hits cap BEFORE invoking DataForSEO.
+    const third = await callBudgeted("get_serp_results", serpArgs);
+    expect(third.isError).toBe(true);
+    expect(JSON.stringify(third.content)).toContain(
+      "Daily service research cap reached (2/2)",
+    );
+    expect(mocks.serpLive).toHaveBeenCalledTimes(2);
+
+    // Read-only tools still succeed when cap is exhausted and never touch KV.
+    mocks.kvGet.mockClear();
+    mocks.kvPut.mockClear();
+    expect(
+      (await callBudgeted("list_saved_keywords", { projectId: "project-1" }))
+        .isError,
+    ).not.toBe(true);
+    expect(mocks.kvGet).not.toHaveBeenCalled();
+    expect(mocks.kvPut).not.toHaveBeenCalled();
+
+    // KV failure fails closed BEFORE invoking DataForSEO.
+    mocks.kvStore.clear();
+    mocks.env.KV = undefined;
+    const kvUnavailable = await callBudgeted("get_serp_results", serpArgs);
+    expect(kvUnavailable.isError).toBe(true);
+    expect(mocks.serpLive).toHaveBeenCalledTimes(2);
+  } finally {
+    await budgetedClient.close();
+    await budgetedServer.close();
+  }
 });

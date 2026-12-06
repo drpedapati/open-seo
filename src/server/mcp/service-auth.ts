@@ -9,6 +9,7 @@ import { AuthRepository } from "@/server/auth/repositories/AuthRepository";
 import { AppError } from "@/server/lib/errors";
 import { getEnvValueSync } from "@/server/lib/runtime-env";
 import { buildFirstPartyMcpAuthContext } from "@/server/mcp/context";
+import { parseServiceResearchDailyCap } from "@/server/mcp/service-policy";
 
 const serviceConfigSchema = z.object({
   clientId: z.string().trim().min(1),
@@ -51,6 +52,9 @@ export async function resolveCloudflareMcpContext(
   // user, workspace, membership or OAuth connection as a side effect.
   const owner = await AuthRepository.getHostedUser(config.data.ownerUserId);
   if (!owner) throw new AppError("UNAUTHENTICATED");
+  const researchDailyCap = parseServiceResearchDailyCap(
+    getEnvValueSync(env, "MCP_SERVICE_RESEARCH_DAILY_CAP"),
+  );
   return {
     ...buildFirstPartyMcpAuthContext({
       userId: owner.id,
@@ -62,5 +66,8 @@ export async function resolveCloudflareMcpContext(
     subject: `service:${config.data.clientId}`,
     scopes: ["mcp:read"],
     serviceProjectIds: config.data.projectIds,
+    ...(researchDailyCap > 0
+      ? { serviceResearchDailyCap: researchDailyCap }
+      : {}),
   };
 }
