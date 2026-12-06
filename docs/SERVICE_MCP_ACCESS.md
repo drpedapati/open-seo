@@ -5,11 +5,12 @@ This optional mode accepts a dedicated Cloudflare Access service token on
 human sign-in or enable machine access to the dashboard, server functions,
 or chat. It is disabled until all three settings below are present.
 
-| Setting                     | Value                                          |
-| --------------------------- | ---------------------------------------------- |
-| `MCP_SERVICE_CLIENT_ID`     | One dedicated Access service token's client ID |
-| `MCP_SERVICE_OWNER_USER_ID` | Existing Cloudflare user's OpenSEO database ID |
-| `MCP_SERVICE_PROJECT_IDS`   | Comma-separated explicit project IDs           |
+| Setting                          | Value                                                                                |
+| -------------------------------- | ------------------------------------------------------------------------------------ |
+| `MCP_SERVICE_CLIENT_ID`          | One dedicated Access service token's client ID                                       |
+| `MCP_SERVICE_OWNER_USER_ID`      | Existing Cloudflare user's OpenSEO database ID                                       |
+| `MCP_SERVICE_PROJECT_IDS`        | Comma-separated explicit project IDs                                                 |
+| `MCP_SERVICE_RESEARCH_DAILY_CAP` | Optional integer `1`–`500` (default `0` = disabled) enabling budgeted research tools |
 
 The owner must already exist. Its workspace remains `delegated-<user ID>`,
 matching normal Cloudflare human authentication. Every project request also
@@ -30,11 +31,40 @@ update the stored connection credentials. They do not purchase SEO data.
 Missing GSC configuration or consent is reported rather than established by
 the service. Missing audit/rank data never starts a new paid refresh.
 
-Paid research, saving keywords, starting audits, and unclassified future
-tools are denied at invocation and omitted from discovery. `get_audit_status`
-is deliberately excluded because its implementation can update audit state.
-The application's existing scheduled rank checks are unchanged and are not
-controlled by this credential. This is not a global account spending cap.
+Paid research, saving keywords, starting audits, backlink queries, and
+unclassified future tools are denied at invocation and omitted from discovery by
+default. `get_audit_status` is deliberately excluded because its implementation
+can update audit state. The application's existing scheduled rank checks are
+unchanged and are not controlled by this credential. This is not a global
+account spending cap.
+
+### Optional budgeted research tools
+
+When `MCP_SERVICE_RESEARCH_DAILY_CAP` is unset, empty, `0`, or invalid (not an
+integer in `1`–`500`), behavior stays strictly read-only (the eight tools above).
+
+When `MCP_SERVICE_RESEARCH_DAILY_CAP` is set to an integer in `1`–`500`, the
+service token also receives five low-cost, read-only DataForSEO research tools:
+`get_serp_results`, `get_keyword_metrics`, `research_keywords`,
+`find_serp_competitors`, and `get_domain_keyword_suggestions`. Write tools
+(`save_keywords`), audit triggers (`run_site_audit`, `get_audit_status`), local
+tools, and expensive backlink tools (`get_backlinks_overview`,
+`get_backlinks_profile`) remain hidden and denied.
+
+Before invoking any budgeted research tool, the Worker enforces a UTC-day
+counter in Cloudflare `KV` (`env.KV`, key
+`mcp:service:research-cap:<clientId>:<YYYY-MM-DD>`, TTL `172800`s):
+
+- When the stored count reaches the cap, the call fails before DataForSEO is
+  called with `Daily service research cap reached (<count>/<cap>)`.
+- If `env.KV` is unavailable, throws, or contains an unexpected counter value,
+  the budgeted research call fails closed so the spending guardrail is never
+  bypassed silently.
+- The eight read-only tools in `SERVICE_READ_TOOLS` never read or increment the
+  daily research counter and remain available even when the cap is exhausted.
+- Cloudflare `KV` is eventually consistent across edge locations, so treat the
+  counter as a lightweight daily guardrail rather than a strict atomic billing
+  lock.
 
 Service calls skip MCP analytics/activation writes. Existing Cloudflare
 request logging remains available; no token or client secret is logged.

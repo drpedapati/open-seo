@@ -7,6 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { getMcpResource } from "@/lib/oauth-resource";
+import { MAX_SERVICE_RESEARCH_DAILY_CAP } from "@/server/mcp/service-policy";
 import { buildDashboardUrl } from "@/server/mcp/urls";
 
 type McpAuth = {
@@ -18,6 +19,7 @@ type McpAuth = {
   audience: string;
   subject: string;
   serviceProjectIds?: string[];
+  serviceResearchDailyCap?: number;
 };
 
 export const MCP_AUTH_CONTEXT_PROP = "openSeoAuth";
@@ -35,6 +37,12 @@ const mcpToolAuthContextSchema = z.object({
   // Present only for an explicitly configured Cloudflare machine principal.
   // userId/email identify its existing resource owner, never the actor.
   serviceProjectIds: z.array(z.string().min(1)).min(1).optional(),
+  serviceResearchDailyCap: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_SERVICE_RESEARCH_DAILY_CAP)
+    .optional(),
 });
 
 export type McpToolAuthContext = z.infer<typeof mcpToolAuthContextSchema>;

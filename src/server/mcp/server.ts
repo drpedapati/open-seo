@@ -38,6 +38,7 @@ import { whoamiTool } from "@/server/mcp/tools/whoami";
 export function registerOpenSeoMcpTools(
   server: McpServer,
   readOnlyService = false,
+  includeBudgetedResearch = false,
 ) {
   server.registerTool(
     whoamiTool.name,
@@ -111,9 +112,29 @@ export function registerOpenSeoMcpTools(
       getAuditPagesTool.handler,
     ),
   );
-  // Only the explicitly reviewed read tools above are exposed to services.
-  if (readOnlyService) return;
+  // Only the explicitly reviewed read tools above are exposed to services by
+  // default. When MCP_SERVICE_RESEARCH_DAILY_CAP > 0, the five low-cost
+  // budgeted research tools below are also exposed.
+  if (readOnlyService && !includeBudgetedResearch) return;
 
+  server.registerTool(
+    getSerpResultsTool.name,
+    getSerpResultsTool.config,
+    instrumentMcpToolHandler(
+      getSerpResultsTool.name,
+      getSerpResultsTool.config.outputSchema,
+      getSerpResultsTool.handler,
+    ),
+  );
+  server.registerTool(
+    getKeywordMetricsTool.name,
+    getKeywordMetricsTool.config,
+    instrumentMcpToolHandler(
+      getKeywordMetricsTool.name,
+      getKeywordMetricsTool.config.outputSchema,
+      getKeywordMetricsTool.handler,
+    ),
+  );
   server.registerTool(
     researchKeywordsTool.name,
     researchKeywordsTool.config,
@@ -123,6 +144,28 @@ export function registerOpenSeoMcpTools(
       researchKeywordsTool.handler,
     ),
   );
+  server.registerTool(
+    findSerpCompetitorsTool.name,
+    findSerpCompetitorsTool.config,
+    instrumentMcpToolHandler(
+      findSerpCompetitorsTool.name,
+      findSerpCompetitorsTool.config.outputSchema,
+      findSerpCompetitorsTool.handler,
+    ),
+  );
+  server.registerTool(
+    getDomainKeywordSuggestionsTool.name,
+    getDomainKeywordSuggestionsTool.config,
+    instrumentMcpToolHandler(
+      getDomainKeywordSuggestionsTool.name,
+      getDomainKeywordSuggestionsTool.config.outputSchema,
+      getDomainKeywordSuggestionsTool.handler,
+    ),
+  );
+  // Write, audit-triggering, local, and expensive backlink tools below stay
+  // excluded from service tokens even when budgeted research is enabled.
+  if (readOnlyService) return;
+
   server.registerTool(
     saveKeywordsTool.name,
     saveKeywordsTool.config,
@@ -139,15 +182,6 @@ export function registerOpenSeoMcpTools(
       getDomainOverviewTool.name,
       getDomainOverviewTool.config.outputSchema,
       getDomainOverviewTool.handler,
-    ),
-  );
-  server.registerTool(
-    getDomainKeywordSuggestionsTool.name,
-    getDomainKeywordSuggestionsTool.config,
-    instrumentMcpToolHandler(
-      getDomainKeywordSuggestionsTool.name,
-      getDomainKeywordSuggestionsTool.config.outputSchema,
-      getDomainKeywordSuggestionsTool.handler,
     ),
   );
   server.registerTool(
@@ -169,30 +203,12 @@ export function registerOpenSeoMcpTools(
     ),
   );
   server.registerTool(
-    getSerpResultsTool.name,
-    getSerpResultsTool.config,
-    instrumentMcpToolHandler(
-      getSerpResultsTool.name,
-      getSerpResultsTool.config.outputSchema,
-      getSerpResultsTool.handler,
-    ),
-  );
-  server.registerTool(
     getRankedKeywordsTool.name,
     getRankedKeywordsTool.config,
     instrumentMcpToolHandler(
       getRankedKeywordsTool.name,
       getRankedKeywordsTool.config.outputSchema,
       getRankedKeywordsTool.handler,
-    ),
-  );
-  server.registerTool(
-    findSerpCompetitorsTool.name,
-    findSerpCompetitorsTool.config,
-    instrumentMcpToolHandler(
-      findSerpCompetitorsTool.name,
-      findSerpCompetitorsTool.config.outputSchema,
-      findSerpCompetitorsTool.handler,
     ),
   );
   server.registerTool(
@@ -220,15 +236,6 @@ export function registerOpenSeoMcpTools(
       getGoogleBusinessQuestionsTool.name,
       getGoogleBusinessQuestionsTool.config.outputSchema,
       getGoogleBusinessQuestionsTool.handler,
-    ),
-  );
-  server.registerTool(
-    getKeywordMetricsTool.name,
-    getKeywordMetricsTool.config,
-    instrumentMcpToolHandler(
-      getKeywordMetricsTool.name,
-      getKeywordMetricsTool.config.outputSchema,
-      getKeywordMetricsTool.handler,
     ),
   );
   server.registerTool(
