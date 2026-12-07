@@ -5,12 +5,13 @@ This optional mode accepts a dedicated Cloudflare Access service token on
 human sign-in or enable machine access to the dashboard, server functions,
 or chat. It is disabled until all three settings below are present.
 
-| Setting                          | Value                                                                                |
-| -------------------------------- | ------------------------------------------------------------------------------------ |
-| `MCP_SERVICE_CLIENT_ID`          | One dedicated Access service token's client ID                                       |
-| `MCP_SERVICE_OWNER_USER_ID`      | Existing Cloudflare user's OpenSEO database ID                                       |
-| `MCP_SERVICE_PROJECT_IDS`        | Comma-separated explicit project IDs                                                 |
-| `MCP_SERVICE_RESEARCH_DAILY_CAP` | Optional integer `1`–`500` (default `0` = disabled) enabling budgeted research tools |
+| Setting                            | Value                                                                                              |
+| ---------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `MCP_SERVICE_CLIENT_ID`            | One dedicated Access service token's client ID                                                     |
+| `MCP_SERVICE_OWNER_USER_ID`        | Existing Cloudflare user's OpenSEO database ID                                                     |
+| `MCP_SERVICE_PROJECT_IDS`          | Comma-separated explicit project IDs                                                               |
+| `MCP_SERVICE_RESEARCH_DAILY_CAP`   | Optional integer `1`–`500` (default `0` = disabled) enabling budgeted research tools               |
+| `MCP_SERVICE_RESEARCH_MONTHLY_CAP` | Optional integer `1`–`5000` (defaults to `min(daily * 10, 5000)` when daily > 0; `0` fails closed) |
 
 The owner must already exist. Its workspace remains `delegated-<user ID>`,
 matching normal Cloudflare human authentication. Every project request also
@@ -41,30 +42,48 @@ account spending cap.
 ### Optional budgeted research tools
 
 When `MCP_SERVICE_RESEARCH_DAILY_CAP` is unset, empty, `0`, or invalid (not an
-integer in `1`–`500`), behavior stays strictly read-only (the eight tools above).
+integer in `1`–`500`), or `MCP_SERVICE_RESEARCH_MONTHLY_CAP` is explicitly set
+to `0` or an invalid value, behavior stays strictly read-only (the eight tools
+above).
 
-When `MCP_SERVICE_RESEARCH_DAILY_CAP` is set to an integer in `1`–`500`, the
-service token also receives five low-cost, read-only DataForSEO research tools:
+When `MCP_SERVICE_RESEARCH_DAILY_CAP` is set to an integer in `1`–`500` (and
+monthly cap is omitted or a valid integer in `1`–`5000`), the service token
+also receives five low-cost, read-only DataForSEO research tools:
 `get_serp_results`, `get_keyword_metrics`, `research_keywords`,
 `find_serp_competitors`, and `get_domain_keyword_suggestions`. Write tools
 (`save_keywords`), audit triggers (`run_site_audit`, `get_audit_status`), local
 tools, and expensive backlink tools (`get_backlinks_overview`,
 `get_backlinks_profile`) remain hidden and denied.
 
-Before invoking any budgeted research tool, the Worker enforces a UTC-day
-counter in Cloudflare `KV` (`env.KV`, key
-`mcp:service:research-cap:<clientId>:<YYYY-MM-DD>`, TTL `172800`s):
+Two layers of hard spending guardrails apply before any DataForSEO call:
 
-- When the stored count reaches the cap, the call fails before DataForSEO is
-  called with `Daily service research cap reached (<count>/<cap>)`.
-- If `env.KV` is unavailable, throws, or contains an unexpected counter value,
-  the budgeted research call fails closed so the spending guardrail is never
-  bypassed silently.
-- The eight read-only tools in `SERVICE_READ_TOOLS` never read or increment the
-  daily research counter and remain available even when the cap is exhausted.
-- Cloudflare `KV` is eventually consistent across edge locations, so treat the
-  counter as a lightweight daily guardrail rather than a strict atomic billing
-  lock.
+1. **Per-call input clamps (service tokens only):**
+   - `includeClickstreamData: true` is rejected (`VALIDATION_ERROR`) on
+     `research_keywords` and `get_keyword_metrics` (removes the 2× cost
+     multiplier).
+   - `get_serp_results` allows at most `3` queries per call (and requests
+     `depth: 20` instead of `100`, matching its 20-item response slice).
+   - `research_keywords` allows at most `2` seeds and `resultLimit <= 150`.
+   - `get_keyword_metrics` allows at most `200` keywords per call.
+   - Rejected calls never consume daily or monthly budget.
+2. **Atomic daily + monthly caps in Cloudflare D1 (`env.DB`):**
+   - Stored in `mcp_service_research_usage` (bootstrapped idempotently with
+     `CREATE TABLE IF NOT EXISTS`, no manual migration needed) with
+     `CHECK (count <= cap)`.
+   - Every budgeted research call atomically upserts both the UTC-day bucket
+     (`day:<clientId>:<YYYY-MM-DD>`) and the UTC-month bucket
+     (`month:<clientId>:<YYYY-MM>`) in one multi-row SQL `INSERT ... ON CONFLICT`
+     statement. If either limit is exceeded, SQLite rolls back both rows and
+     returns `RATE_LIMITED` (`Daily service research cap reached (<count>/<cap>)`
+     or `Monthly service research cap reached (<count>/<cap>)`) before calling
+     DataForSEO.
+   - If `env.DB` is unavailable or throws an unexpected error, the call fails
+     closed (`UPSTREAM_UNAVAILABLE`) so the spending guardrail is never
+     bypassed silently.
+   - The eight read-only tools in `SERVICE_READ_TOOLS` never touch D1 budget
+     counters and remain available even when a cap is exhausted.
+   - Keep DataForSEO auto-recharge disabled and set an account spend limit in
+     the DataForSEO dashboard as an independent provider-side wall.
 
 Service calls skip MCP analytics/activation writes. Existing Cloudflare
 request logging remains available; no token or client secret is logged.

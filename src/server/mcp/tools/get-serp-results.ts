@@ -99,6 +99,7 @@ export const getSerpResultsTool = {
         try {
           const items = await client.serp.live({
             keyword: q.keyword,
+            depth: 20,
             ...resolveMarket(q, context.project),
           });
           // Trim noise — return only essentials per item.

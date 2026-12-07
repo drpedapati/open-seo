@@ -251,7 +251,8 @@ describe("handleSelfHostedOpenSeoMcpRequest", () => {
       audience: "https://open-seo.test/mcp",
       baseUrl: "https://open-seo.test",
       serviceProjectIds: ["project-1"],
-      serviceResearchDailyCap: 25,
+      serviceResearchDailyCap: 10,
+      serviceResearchMonthlyCap: 100,
     });
     const { handleSelfHostedOpenSeoMcpRequest } = await import("./transport");
     const { registerOpenSeoMcpTools } = await import("./server");
@@ -267,7 +268,8 @@ describe("handleSelfHostedOpenSeoMcpRequest", () => {
     ).toMatchObject({
       subject: "service:fixture.access",
       serviceProjectIds: ["project-1"],
-      serviceResearchDailyCap: 25,
+      serviceResearchDailyCap: 10,
+      serviceResearchMonthlyCap: 100,
     });
     expect(registerOpenSeoMcpTools).toHaveBeenCalledWith(
       expect.anything(),

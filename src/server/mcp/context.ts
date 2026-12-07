@@ -7,7 +7,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { z } from "zod";
 import type { BillingCustomerContext } from "@/server/billing/subscription";
 import { getMcpResource } from "@/lib/oauth-resource";
-import { MAX_SERVICE_RESEARCH_DAILY_CAP } from "@/server/mcp/service-policy";
+import {
+  MAX_SERVICE_RESEARCH_DAILY_CAP,
+  MAX_SERVICE_RESEARCH_MONTHLY_CAP,
+} from "@/server/mcp/service-policy";
 import { buildDashboardUrl } from "@/server/mcp/urls";
 
 type McpAuth = {
@@ -20,6 +23,7 @@ type McpAuth = {
   subject: string;
   serviceProjectIds?: string[];
   serviceResearchDailyCap?: number;
+  serviceResearchMonthlyCap?: number;
 };
 
 export const MCP_AUTH_CONTEXT_PROP = "openSeoAuth";
@@ -42,6 +46,12 @@ const mcpToolAuthContextSchema = z.object({
     .int()
     .min(1)
     .max(MAX_SERVICE_RESEARCH_DAILY_CAP)
+    .optional(),
+  serviceResearchMonthlyCap: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_SERVICE_RESEARCH_MONTHLY_CAP)
     .optional(),
 });
 

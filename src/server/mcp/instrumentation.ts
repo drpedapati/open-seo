@@ -9,10 +9,11 @@ import {
 } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 import { AppError, asAppError } from "@/server/lib/errors";
 import {
-  getServiceResearchCapKey,
+  getServiceResearchDayBucketKey,
+  getServiceResearchMonthBucketKey,
   SERVICE_BUDGETED_RESEARCH_TOOLS,
   SERVICE_READ_TOOLS,
-  SERVICE_RESEARCH_CAP_TTL_SECONDS,
+  validateServiceResearchArgs,
 } from "@/server/mcp/service-policy";
 import { recordExternalMcpToolCall } from "@/server/features/activation/mcpActivation";
 import { captureServerError, captureServerEvent } from "@/server/lib/posthog";
@@ -62,85 +63,142 @@ function captureMcpToolCall(
   }
 }
 
-function getResearchCapKv(): Pick<KVNamespace, "get" | "put"> | null {
+const CREATE_RESEARCH_USAGE_TABLE_SQL = `
+CREATE TABLE IF NOT EXISTS mcp_service_research_usage (
+  bucket_key TEXT PRIMARY KEY NOT NULL,
+  count INTEGER NOT NULL CHECK (count >= 0),
+  cap INTEGER NOT NULL CHECK (cap > 0),
+  updated_at TEXT NOT NULL,
+  CHECK (count <= cap)
+)
+`.trim();
+
+const UPSERT_RESEARCH_BUCKETS_SQL = `
+INSERT INTO mcp_service_research_usage (bucket_key, count, cap, updated_at)
+VALUES (?1, 1, ?2, ?5), (?3, 1, ?4, ?5)
+ON CONFLICT(bucket_key) DO UPDATE SET
+  cap = excluded.cap,
+  count = mcp_service_research_usage.count + 1,
+  updated_at = excluded.updated_at
+`.trim();
+
+const SELECT_RESEARCH_BUCKETS_SQL = `
+SELECT bucket_key, count
+FROM mcp_service_research_usage
+WHERE bucket_key IN (?1, ?2)
+`.trim();
+
+type ResearchBudgetDb = Pick<D1Database, "prepare">;
+const initializedBudgetDbs = new WeakSet<object>();
+
+function getResearchCapDb(): ResearchBudgetDb | null {
   const maybeEnv: unknown = env;
   if (typeof maybeEnv !== "object" || maybeEnv === null) return null;
-  const maybeKv: unknown = Reflect.get(maybeEnv, "KV");
-  if (typeof maybeKv !== "object" || maybeKv === null) return null;
-  const get: unknown = Reflect.get(maybeKv, "get");
-  const put: unknown = Reflect.get(maybeKv, "put");
-  if (typeof get !== "function" || typeof put !== "function") return null;
-  return env.KV;
+  const maybeDb: unknown = Reflect.get(maybeEnv, "DB");
+  if (typeof maybeDb !== "object" || maybeDb === null) return null;
+  const prepare: unknown = Reflect.get(maybeDb, "prepare");
+  if (typeof prepare !== "function") return null;
+  return env.DB;
 }
 
-function parseResearchCapCounter(raw: unknown): number {
-  if (raw === null) return 0;
-  if (typeof raw !== "string") {
+function isCheckConstraintError(error: unknown): boolean {
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return /constraint/i.test(message);
+}
+
+async function ensureResearchUsageTable(db: ResearchBudgetDb): Promise<void> {
+  if (initializedBudgetDbs.has(db)) return;
+  try {
+    await db.prepare(CREATE_RESEARCH_USAGE_TABLE_SQL).run();
+    initializedBudgetDbs.add(db);
+  } catch {
     throw new AppError(
       "UPSTREAM_UNAVAILABLE",
-      "Service research cap storage returned an invalid counter",
+      "Service research cap storage unavailable",
     );
   }
-  const trimmed = raw.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    throw new AppError(
-      "UPSTREAM_UNAVAILABLE",
-      "Service research cap storage returned an invalid counter",
-    );
-  }
-  const parsed = Number(trimmed);
-  if (!Number.isSafeInteger(parsed)) {
-    throw new AppError(
-      "UPSTREAM_UNAVAILABLE",
-      "Service research cap storage returned an invalid counter",
-    );
-  }
-  return parsed;
 }
 
 async function consumeServiceResearchBudget(
   clientId: string | null,
-  cap: number,
+  dailyCap: number,
+  monthlyCap: number,
 ): Promise<void> {
   if (!clientId) {
     throw new AppError("FORBIDDEN");
   }
-  const kv = getResearchCapKv();
-  if (!kv) {
-    throw new AppError(
-      "UPSTREAM_UNAVAILABLE",
-      "Service research cap storage unavailable",
-    );
-  }
-  const key = getServiceResearchCapKey(clientId);
-  let rawCount: unknown;
-  try {
-    rawCount = await kv.get(key);
-  } catch {
+  const db = getResearchCapDb();
+  if (!db) {
     throw new AppError(
       "UPSTREAM_UNAVAILABLE",
       "Service research cap storage unavailable",
     );
   }
 
-  const currentCount = parseResearchCapCounter(rawCount);
-  if (currentCount >= cap) {
+  await ensureResearchUsageTable(db);
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const dayKey = getServiceResearchDayBucketKey(clientId, now);
+  const monthKey = getServiceResearchMonthBucketKey(clientId, now);
+
+  try {
+    // Single multi-row UPSERT is atomic in SQLite/D1: if either bucket
+    // violates CHECK (count <= cap), both rows roll back together.
+    await db
+      .prepare(UPSERT_RESEARCH_BUCKETS_SQL)
+      .bind(dayKey, dailyCap, monthKey, monthlyCap, nowIso)
+      .run();
+    return;
+  } catch (error) {
+    if (!isCheckConstraintError(error)) {
+      throw new AppError(
+        "UPSTREAM_UNAVAILABLE",
+        "Service research cap storage unavailable",
+      );
+    }
+  }
+
+  // Determine which bucket hit its cap for an actionable RATE_LIMITED error.
+  let dayCount: number | null = null;
+  let monthCount: number | null = null;
+  try {
+    const queryResult = await db
+      .prepare(SELECT_RESEARCH_BUCKETS_SQL)
+      .bind(dayKey, monthKey)
+      .all<{ bucket_key: string; count: number }>();
+    for (const row of queryResult.results ?? []) {
+      if (row.bucket_key === dayKey && typeof row.count === "number") {
+        dayCount = row.count;
+      } else if (row.bucket_key === monthKey && typeof row.count === "number") {
+        monthCount = row.count;
+      }
+    }
+  } catch {
+    // Fall back to generic cap message below if diagnostic read fails.
+  }
+
+  if (dayCount !== null && dayCount >= dailyCap) {
     throw new AppError(
       "RATE_LIMITED",
-      `Daily service research cap reached (${currentCount}/${cap})`,
+      `Daily service research cap reached (${dayCount}/${dailyCap})`,
     );
   }
-
-  try {
-    await kv.put(key, String(currentCount + 1), {
-      expirationTtl: SERVICE_RESEARCH_CAP_TTL_SECONDS,
-    });
-  } catch {
+  if (monthCount !== null && monthCount >= monthlyCap) {
     throw new AppError(
-      "UPSTREAM_UNAVAILABLE",
-      "Service research cap storage unavailable",
+      "RATE_LIMITED",
+      `Monthly service research cap reached (${monthCount}/${monthlyCap})`,
     );
   }
+  throw new AppError(
+    "RATE_LIMITED",
+    `Service research cap reached (daily ${dailyCap}, monthly ${monthlyCap})`,
+  );
 }
 
 async function enforceServiceToolPolicy(
@@ -151,8 +209,13 @@ async function enforceServiceToolPolicy(
   if (!auth.serviceProjectIds) return;
   if (SERVICE_READ_TOOLS.has(toolName)) return;
 
-  const cap = auth.serviceResearchDailyCap ?? 0;
-  if (cap <= 0 || !SERVICE_BUDGETED_RESEARCH_TOOLS.has(toolName)) {
+  const dailyCap = auth.serviceResearchDailyCap ?? 0;
+  const monthlyCap = auth.serviceResearchMonthlyCap ?? 0;
+  if (
+    dailyCap <= 0 ||
+    monthlyCap <= 0 ||
+    !SERVICE_BUDGETED_RESEARCH_TOOLS.has(toolName)
+  ) {
     throw new AppError("FORBIDDEN");
   }
 
@@ -166,7 +229,12 @@ async function enforceServiceToolPolicy(
     throw new AppError("FORBIDDEN");
   }
 
-  await consumeServiceResearchBudget(auth.clientId, cap);
+  const clampViolation = validateServiceResearchArgs(toolName, args);
+  if (clampViolation) {
+    throw new AppError("VALIDATION_ERROR", clampViolation);
+  }
+
+  await consumeServiceResearchBudget(auth.clientId, dailyCap, monthlyCap);
 }
 
 /**
