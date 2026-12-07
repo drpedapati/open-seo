@@ -17,8 +17,12 @@ import { registerOpenSeoMcpTools } from "@/server/mcp/server";
 function createOpenSeoMcpServer(
   readOnlyService = false,
   serviceResearchDailyCap = 0,
+  serviceResearchMonthlyCap = 0,
 ) {
-  const allowBudgetedResearch = readOnlyService && serviceResearchDailyCap > 0;
+  const allowBudgetedResearch =
+    readOnlyService &&
+    serviceResearchDailyCap > 0 &&
+    serviceResearchMonthlyCap > 0;
   const server = new McpServer(
     {
       name: "OpenSEO MCP",
@@ -38,7 +42,7 @@ function createOpenSeoMcpServer(
     {
       instructions: readOnlyService
         ? allowBudgetedResearch
-          ? `Scoped service access to explicitly allowed projects with a daily cap of ${serviceResearchDailyCap} budgeted research tool calls. Writes, site audits, and backlinks are unavailable.`
+          ? `Scoped service access to explicitly allowed projects with atomic caps of ${serviceResearchDailyCap}/day and ${serviceResearchMonthlyCap}/month on budgeted research calls (clickstream disabled, batch sizes clamped). Writes, site audits, and backlinks are unavailable.`
           : "Read-only service access to explicitly allowed projects. Paid research, refreshes and editing are unavailable."
         : "OpenSEO research tools use credits. Proceed with normal focused research, but ask the user for confirmation before planned batches over 2,000 credits.",
     },
@@ -122,6 +126,7 @@ function handleOpenSeoMcpRequest(
   const server = createOpenSeoMcpServer(
     isService,
     isService ? (authContext.serviceResearchDailyCap ?? 0) : 0,
+    isService ? (authContext.serviceResearchMonthlyCap ?? 0) : 0,
   );
   const handler = createMcpHandler(server, {
     route: MCP_ROUTE,

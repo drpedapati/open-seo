@@ -208,12 +208,12 @@ describe("Cloudflare MCP service identity", () => {
   );
 
   it.each([
-    ["1", 1],
-    [" 25 ", 25],
-    ["500", 500],
+    ["1", 1, 10],
+    [" 25 ", 25, 250],
+    ["500", 500, 5000],
   ])(
-    "parses valid MCP_SERVICE_RESEARCH_DAILY_CAP %j as %d",
-    async (rawCap, expected) => {
+    "parses valid MCP_SERVICE_RESEARCH_DAILY_CAP %j as %d with default monthly cap %d",
+    async (rawCap, expectedDaily, expectedMonthly) => {
       mocks.env.MCP_SERVICE_RESEARCH_DAILY_CAP = rawCap;
       const { resolveCloudflareMcpContext } = await import("./service-auth");
       const context = await resolveCloudflareMcpContext(
@@ -223,8 +223,33 @@ describe("Cloudflare MCP service identity", () => {
       expect(context).toMatchObject({
         subject: "service:fixture.access",
         serviceProjectIds: ["project-1", "project-2"],
-        serviceResearchDailyCap: expected,
+        serviceResearchDailyCap: expectedDaily,
+        serviceResearchMonthlyCap: expectedMonthly,
       });
     },
   );
+
+  it("honors explicit MCP_SERVICE_RESEARCH_MONTHLY_CAP and fails closed on 0 or invalid", async () => {
+    mocks.env.MCP_SERVICE_RESEARCH_DAILY_CAP = "10";
+    mocks.env.MCP_SERVICE_RESEARCH_MONTHLY_CAP = "75";
+    const { resolveCloudflareMcpContext } = await import("./service-auth");
+    const enabled = await resolveCloudflareMcpContext(
+      await headers(),
+      "https://open-seo.test",
+    );
+    expect(enabled).toMatchObject({
+      serviceResearchDailyCap: 10,
+      serviceResearchMonthlyCap: 75,
+    });
+
+    for (const invalidMonthly of ["0", "-5", "abc", "5001"]) {
+      mocks.env.MCP_SERVICE_RESEARCH_MONTHLY_CAP = invalidMonthly;
+      const disabled = await resolveCloudflareMcpContext(
+        await headers(),
+        "https://open-seo.test",
+      );
+      expect(disabled).not.toHaveProperty("serviceResearchDailyCap");
+      expect(disabled).not.toHaveProperty("serviceResearchMonthlyCap");
+    }
+  });
 });

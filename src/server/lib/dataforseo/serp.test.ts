@@ -5,6 +5,7 @@ vi.mock("@/server/lib/runtime-env", () => ({
 }));
 
 import {
+  fetchLiveSerp,
   fetchRankCheckTaskResult,
   postRankCheckTasks,
 } from "@/server/lib/dataforseo/serp";
@@ -173,5 +174,42 @@ describe("rank check task queue", () => {
         serpFeatures: ["organic"],
       },
     });
+  });
+
+  it("passes explicit depth to fetchLiveSerp and defaults to 100", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({
+        status_code: 20000,
+        tasks: [
+          {
+            id: "live-1",
+            status_code: 20000,
+            cost: 0.0035,
+            path: ["v3", "serp", "google", "organic", "live", "advanced"],
+            result: [{ items: [] }],
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await fetchLiveSerp({
+      keyword: "fishbone diagram",
+      locationCode: 2840,
+      languageCode: "en",
+      depth: 20,
+    });
+    await fetchLiveSerp({
+      keyword: "fishbone diagram",
+      locationCode: 2840,
+      languageCode: "en",
+    });
+
+    expect(parseDataforseoRequestBody(fetchMock.mock.calls[0]?.[1])).toEqual([
+      expect.objectContaining({ keyword: "fishbone diagram", depth: 20 }),
+    ]);
+    expect(parseDataforseoRequestBody(fetchMock.mock.calls[1]?.[1])).toEqual([
+      expect.objectContaining({ keyword: "fishbone diagram", depth: 100 }),
+    ]);
   });
 });

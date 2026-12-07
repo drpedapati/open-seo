@@ -9,23 +9,54 @@ import {
 } from "./service-policy";
 
 const mocks = vi.hoisted(() => {
-  const kvStore = new Map<string, string>();
-  const kvGet = vi.fn(async (key: string) => kvStore.get(key) ?? null);
-  const kvPut = vi.fn(
-    async (
-      key: string,
-      value: string,
-      _options?: { expirationTtl?: number },
-    ) => {
-      kvStore.set(key, value);
-    },
-  );
+  const dbStore = new Map<string, number>();
+  const dbPrepare = vi.fn((sql: string) => {
+    let params: unknown[] = [];
+    const stmt = {
+      bind(...next: unknown[]) {
+        params = next;
+        return stmt;
+      },
+      async run() {
+        if (sql.includes("CREATE TABLE")) return { success: true };
+        const [dayKey, dailyCap, monthKey, monthlyCap] = params;
+        if (
+          typeof dayKey !== "string" ||
+          typeof dailyCap !== "number" ||
+          typeof monthKey !== "string" ||
+          typeof monthlyCap !== "number"
+        ) {
+          throw new Error("Invalid bind parameters");
+        }
+        const dayNext = (dbStore.get(dayKey) ?? 0) + 1;
+        const monthNext = (dbStore.get(monthKey) ?? 0) + 1;
+        if (dayNext > dailyCap || monthNext > monthlyCap) {
+          throw new Error(
+            "D1_ERROR: CHECK constraint failed: count <= cap: SQLITE_CONSTRAINT",
+          );
+        }
+        dbStore.set(dayKey, dayNext);
+        dbStore.set(monthKey, monthNext);
+        return { success: true };
+      },
+      async all() {
+        const results: { bucket_key: string; count: number }[] = [];
+        for (const key of params) {
+          if (typeof key !== "string") continue;
+          const count = dbStore.get(key);
+          if (count !== undefined) results.push({ bucket_key: key, count });
+        }
+        return { results };
+      },
+    };
+    return stmt;
+  });
   const env: {
     AUTH_MODE: string;
-    KV?: { get: typeof kvGet; put: typeof kvPut };
+    DB?: { prepare: typeof dbPrepare };
   } = {
     AUTH_MODE: "cloudflare_access",
-    KV: { get: kvGet, put: kvPut },
+    DB: { prepare: dbPrepare },
   };
   return {
     getProjectForOrganization: vi.fn(),
@@ -38,9 +69,8 @@ const mocks = vi.hoisted(() => {
     paid: vi.fn((): unknown => {
       throw new Error("Paid provider must not be called");
     }),
-    kvStore,
-    kvGet,
-    kvPut,
+    dbStore,
+    dbPrepare,
     env,
   };
 });
@@ -97,22 +127,9 @@ beforeEach(async () => {
     throw new Error("Paid provider must not be called");
   });
   mocks.serpLive.mockReset();
-  mocks.kvStore.clear();
-  mocks.kvGet.mockReset();
-  mocks.kvGet.mockImplementation(
-    async (key: string) => mocks.kvStore.get(key) ?? null,
-  );
-  mocks.kvPut.mockReset();
-  mocks.kvPut.mockImplementation(
-    async (
-      key: string,
-      value: string,
-      _options?: { expirationTtl?: number },
-    ) => {
-      mocks.kvStore.set(key, value);
-    },
-  );
-  mocks.env.KV = { get: mocks.kvGet, put: mocks.kvPut };
+  mocks.dbStore.clear();
+  mocks.dbPrepare.mockClear();
+  mocks.env.DB = { prepare: mocks.dbPrepare };
   vi.stubGlobal("fetch", mocks.paid);
   mocks.getProjectForOrganization.mockResolvedValue({
     id: "project-1",
@@ -250,7 +267,11 @@ it("exposes budgeted research tools when cap > 0, enforces KV cap, keeps exclude
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await Promise.all([budgetedClient.connect(ct), budgetedServer.connect(st)]);
 
-  const budgetedContext = { ...context, serviceResearchDailyCap: 2 };
+  const budgetedContext = {
+    ...context,
+    serviceResearchDailyCap: 2,
+    serviceResearchMonthlyCap: 10,
+  };
   const callBudgeted = (name: string, args: Record<string, unknown> = {}) =>
     runWithMcpToolAuthContext(budgetedContext, () =>
       budgetedClient.callTool({ name, arguments: args }),
@@ -275,7 +296,7 @@ it("exposes budgeted research tools when cap > 0, enforces KV cap, keeps exclude
     }
     expect(mocks.paid).not.toHaveBeenCalled();
 
-    // Budgeted research tool succeeds up to cap and increments KV.
+    // Budgeted research tool succeeds up to cap, passes depth: 20, and increments D1.
     mocks.serpLive.mockResolvedValue([
       {
         type: "organic",
@@ -299,14 +320,9 @@ it("exposes budgeted research tools when cap > 0, enforces KV cap, keeps exclude
     expect(first.isError).not.toBe(true);
     expect(second.isError).not.toBe(true);
     expect(mocks.serpLive).toHaveBeenCalledTimes(2);
-
-    const expectedKey = `mcp:service:research-cap:fixture.access:${new Date().toISOString().slice(0, 10)}`;
-    expect(mocks.kvPut).toHaveBeenNthCalledWith(1, expectedKey, "1", {
-      expirationTtl: 172_800,
-    });
-    expect(mocks.kvPut).toHaveBeenNthCalledWith(2, expectedKey, "2", {
-      expirationTtl: 172_800,
-    });
+    expect(mocks.serpLive).toHaveBeenCalledWith(
+      expect.objectContaining({ depth: 20 }),
+    );
 
     // Third call hits cap BEFORE invoking DataForSEO.
     const third = await callBudgeted("get_serp_results", serpArgs);
@@ -316,21 +332,19 @@ it("exposes budgeted research tools when cap > 0, enforces KV cap, keeps exclude
     );
     expect(mocks.serpLive).toHaveBeenCalledTimes(2);
 
-    // Read-only tools still succeed when cap is exhausted and never touch KV.
-    mocks.kvGet.mockClear();
-    mocks.kvPut.mockClear();
+    // Read-only tools still succeed when cap is exhausted and never touch D1.
+    mocks.dbPrepare.mockClear();
     expect(
       (await callBudgeted("list_saved_keywords", { projectId: "project-1" }))
         .isError,
     ).not.toBe(true);
-    expect(mocks.kvGet).not.toHaveBeenCalled();
-    expect(mocks.kvPut).not.toHaveBeenCalled();
+    expect(mocks.dbPrepare).not.toHaveBeenCalled();
 
-    // KV failure fails closed BEFORE invoking DataForSEO.
-    mocks.kvStore.clear();
-    mocks.env.KV = undefined;
-    const kvUnavailable = await callBudgeted("get_serp_results", serpArgs);
-    expect(kvUnavailable.isError).toBe(true);
+    // D1 unavailability fails closed BEFORE invoking DataForSEO.
+    mocks.dbStore.clear();
+    mocks.env.DB = undefined;
+    const dbUnavailable = await callBudgeted("get_serp_results", serpArgs);
+    expect(dbUnavailable.isError).toBe(true);
     expect(mocks.serpLive).toHaveBeenCalledTimes(2);
   } finally {
     await budgetedClient.close();

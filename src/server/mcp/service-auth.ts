@@ -9,7 +9,10 @@ import { AuthRepository } from "@/server/auth/repositories/AuthRepository";
 import { AppError } from "@/server/lib/errors";
 import { getEnvValueSync } from "@/server/lib/runtime-env";
 import { buildFirstPartyMcpAuthContext } from "@/server/mcp/context";
-import { parseServiceResearchDailyCap } from "@/server/mcp/service-policy";
+import {
+  parseServiceResearchDailyCap,
+  parseServiceResearchMonthlyCap,
+} from "@/server/mcp/service-policy";
 
 const serviceConfigSchema = z.object({
   clientId: z.string().trim().min(1),
@@ -55,6 +58,11 @@ export async function resolveCloudflareMcpContext(
   const researchDailyCap = parseServiceResearchDailyCap(
     getEnvValueSync(env, "MCP_SERVICE_RESEARCH_DAILY_CAP"),
   );
+  const researchMonthlyCap = parseServiceResearchMonthlyCap(
+    getEnvValueSync(env, "MCP_SERVICE_RESEARCH_MONTHLY_CAP"),
+    researchDailyCap,
+  );
+  const enableBudgetedResearch = researchDailyCap > 0 && researchMonthlyCap > 0;
   return {
     ...buildFirstPartyMcpAuthContext({
       userId: owner.id,
@@ -66,8 +74,11 @@ export async function resolveCloudflareMcpContext(
     subject: `service:${config.data.clientId}`,
     scopes: ["mcp:read"],
     serviceProjectIds: config.data.projectIds,
-    ...(researchDailyCap > 0
-      ? { serviceResearchDailyCap: researchDailyCap }
+    ...(enableBudgetedResearch
+      ? {
+          serviceResearchDailyCap: researchDailyCap,
+          serviceResearchMonthlyCap: researchMonthlyCap,
+        }
       : {}),
   };
 }

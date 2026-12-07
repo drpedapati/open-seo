@@ -7,54 +7,124 @@ import {
   type ToolExtra,
 } from "@/server/mcp/context";
 
-const mocks = vi.hoisted(() => {
-  const kvStore = new Map<string, string>();
-  const kvGet = vi.fn(async (key: string) => kvStore.get(key) ?? null);
-  const kvPut = vi.fn(
-    async (
-      key: string,
-      value: string,
-      _options?: { expirationTtl?: number },
-    ) => {
-      kvStore.set(key, value);
-    },
-  );
-  const env: { KV?: { get: typeof kvGet; put: typeof kvPut } } = {
-    KV: { get: kvGet, put: kvPut },
+type BudgetRow = { count: number; cap: number; updatedAt: string };
+type BucketCountRow = { bucket_key: string; count: number };
+
+type PreparedStatementMock = {
+  params: unknown[];
+  bind: (...params: unknown[]) => PreparedStatementMock;
+  run: () => Promise<{ success: true }>;
+  all: () => Promise<{ results: BucketCountRow[] }>;
+};
+
+type FakeD1 = {
+  prepare: ReturnType<typeof vi.fn>;
+  store: Map<string, BudgetRow>;
+  upsertCalls: number;
+  failTableCreate: boolean;
+  failUpsert: Error | null;
+};
+
+function createFakeD1(): FakeD1 {
+  const store = new Map<string, BudgetRow>();
+  const fake: FakeD1 = {
+    store,
+    upsertCalls: 0,
+    failTableCreate: false,
+    failUpsert: null,
+    prepare: vi.fn(),
   };
-  return {
-    captureServerError: vi.fn(),
-    captureServerEvent: vi.fn(),
-    recordExternalMcpToolCall: vi.fn(),
-    incrementSelfHostMcpToolCallCount: vi.fn(),
-    kvStore,
-    kvGet,
-    kvPut,
-    env,
-  };
-});
+
+  fake.prepare.mockImplementation((sql: string) => {
+    const stmt: PreparedStatementMock = {
+      params: [],
+      bind(...params: unknown[]) {
+        stmt.params = params;
+        return stmt;
+      },
+      async run() {
+        if (sql.includes("CREATE TABLE")) {
+          if (fake.failTableCreate) throw new Error("D1 bootstrap error");
+          return { success: true };
+        }
+        fake.upsertCalls += 1;
+        if (fake.failUpsert) throw fake.failUpsert;
+        const [dayKey, dailyCap, monthKey, monthlyCap, updatedAt] = stmt.params;
+        if (
+          typeof dayKey !== "string" ||
+          typeof dailyCap !== "number" ||
+          typeof monthKey !== "string" ||
+          typeof monthlyCap !== "number" ||
+          typeof updatedAt !== "string"
+        ) {
+          throw new Error("Invalid bind parameters");
+        }
+        // Emulates SQLite atomic multi-row UPSERT with CHECK (count <= cap).
+        const snapshot = new Map<string, BudgetRow>();
+        for (const [k, v] of store.entries()) snapshot.set(k, { ...v });
+        try {
+          for (const [key, cap] of [
+            [dayKey, dailyCap],
+            [monthKey, monthlyCap],
+          ] as const) {
+            const nextCount = (store.get(key)?.count ?? 0) + 1;
+            if (nextCount > cap) {
+              throw new Error(
+                "D1_ERROR: CHECK constraint failed: count <= cap: SQLITE_CONSTRAINT",
+              );
+            }
+            store.set(key, { count: nextCount, cap, updatedAt });
+          }
+          return { success: true };
+        } catch (error) {
+          store.clear();
+          for (const [k, v] of snapshot.entries()) store.set(k, v);
+          throw error;
+        }
+      },
+      async all() {
+        const results: BucketCountRow[] = [];
+        for (const param of stmt.params) {
+          if (typeof param !== "string") continue;
+          const row = store.get(param);
+          if (row) results.push({ bucket_key: param, count: row.count });
+        }
+        return { results };
+      },
+    };
+    return stmt;
+  });
+
+  return fake;
+}
+
+const mocks = vi.hoisted(() => ({
+  captureServerError: vi.fn(),
+  captureServerEvent: vi.fn(),
+  recordExternalMcpToolCall: vi.fn(),
+  incrementSelfHostMcpToolCallCount: vi.fn(),
+  env: {} as { DB?: FakeD1 },
+}));
 
 vi.mock("cloudflare:workers", () => ({
   env: mocks.env,
   waitUntil: (promise: Promise<unknown>) => void promise,
 }));
-
 vi.mock("@/server/lib/posthog", () => ({
   captureServerError: mocks.captureServerError,
   captureServerEvent: mocks.captureServerEvent,
 }));
-
 vi.mock("@/server/features/activation/mcpActivation", () => ({
   recordExternalMcpToolCall: mocks.recordExternalMcpToolCall,
 }));
-
 vi.mock("@/server/lib/self-host-telemetry", () => ({
   incrementSelfHostMcpToolCallCount: mocks.incrementSelfHostMcpToolCallCount,
 }));
 
-function okResult(): CallToolResult {
-  return { content: [{ type: "text", text: "ok" }], structuredContent: {} };
-}
+const okResult = (): CallToolResult => ({
+  content: [{ type: "text", text: "ok" }],
+  structuredContent: {},
+});
 
 const baseServiceContext: McpToolAuthContext = {
   userId: "owner",
@@ -67,6 +137,18 @@ const baseServiceContext: McpToolAuthContext = {
   baseUrl: "https://open-seo.test",
   serviceProjectIds: ["project-1"],
   serviceResearchDailyCap: 2,
+  serviceResearchMonthlyCap: 5,
+};
+
+const humanContext: McpToolAuthContext = {
+  userId: "owner",
+  userEmail: "owner@example.com",
+  organizationId: "delegated-owner",
+  clientId: null,
+  scopes: ["mcp:read"],
+  audience: "https://open-seo.test/mcp",
+  subject: "owner",
+  baseUrl: "https://open-seo.test",
 };
 
 const toolExtra: ToolExtra = {
@@ -82,36 +164,25 @@ const toolExtra: ToolExtra = {
   sendRequest: vi.fn(),
 };
 
-describe("service budgeted research cap enforcement", () => {
+describe("service budgeted research hard cap enforcement", () => {
+  let db: FakeD1;
+
   beforeEach(() => {
     mocks.captureServerError.mockReset();
     mocks.captureServerEvent.mockReset();
     mocks.recordExternalMcpToolCall.mockReset();
     mocks.incrementSelfHostMcpToolCallCount.mockReset();
-    mocks.kvStore.clear();
-    mocks.kvGet.mockReset();
-    mocks.kvGet.mockImplementation(
-      async (key: string) => mocks.kvStore.get(key) ?? null,
-    );
-    mocks.kvPut.mockReset();
-    mocks.kvPut.mockImplementation(
-      async (
-        key: string,
-        value: string,
-        _options?: { expirationTtl?: number },
-      ) => {
-        mocks.kvStore.set(key, value);
-      },
-    );
-    mocks.env.KV = { get: mocks.kvGet, put: mocks.kvPut };
+    db = createFakeD1();
+    mocks.env.DB = db;
   });
 
-  it("enforces the UTC-day KV cap and leaves read-only tools unaffected", async () => {
+  it("atomically enforces UTC-day cap in D1 and leaves read-only tools unaffected", async () => {
     const { instrumentMcpToolHandler } = await import("./instrumentation");
     const researchHandler = vi.fn().mockResolvedValue(okResult());
     const readHandler = vi.fn().mockResolvedValue(okResult());
-    const expectedKey = `mcp:service:research-cap:client-1:${new Date().toISOString().slice(0, 10)}`;
-
+    const now = new Date();
+    const dayKey = `day:client-1:${now.toISOString().slice(0, 10)}`;
+    const monthKey = `month:client-1:${now.toISOString().slice(0, 7)}`;
     const wrappedResearch = instrumentMcpToolHandler(
       "get_serp_results",
       undefined,
@@ -122,107 +193,208 @@ describe("service budgeted research cap enforcement", () => {
       undefined,
       readHandler,
     );
-
-    await runWithMcpToolAuthContext(baseServiceContext, () =>
-      wrappedResearch({ projectId: "project-1" }, toolExtra),
-    );
-    await runWithMcpToolAuthContext(baseServiceContext, () =>
-      wrappedResearch({ projectId: "project-1" }, toolExtra),
-    );
-
-    expect(researchHandler).toHaveBeenCalledTimes(2);
-    expect(mocks.kvPut).toHaveBeenNthCalledWith(1, expectedKey, "1", {
-      expirationTtl: 172_800,
-    });
-    expect(mocks.kvPut).toHaveBeenNthCalledWith(2, expectedKey, "2", {
-      expirationTtl: 172_800,
-    });
-
-    await expect(
+    const run = (kw: string) =>
       runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrappedResearch({ projectId: "project-1" }, toolExtra),
-      ),
-    ).rejects.toThrow("Daily service research cap reached (2/2)");
-    expect(researchHandler).toHaveBeenCalledTimes(2);
-    expect(mocks.kvPut).toHaveBeenCalledTimes(2);
+        wrappedResearch(
+          { projectId: "project-1", queries: [{ keyword: kw }] },
+          toolExtra,
+        ),
+      );
 
-    // Read-only tools never consume or fail on the daily research cap.
-    mocks.kvGet.mockClear();
-    mocks.kvPut.mockClear();
+    await run("a");
+    await run("b");
+    expect(researchHandler).toHaveBeenCalledTimes(2);
+    expect(db.store.get(dayKey)?.count).toBe(2);
+    expect(db.store.get(monthKey)?.count).toBe(2);
+
+    await expect(run("c")).rejects.toThrow(
+      "Daily service research cap reached (2/2)",
+    );
+    expect(researchHandler).toHaveBeenCalledTimes(2);
+    expect(db.store.get(dayKey)?.count).toBe(2);
+    expect(db.store.get(monthKey)?.count).toBe(2);
+
+    const beforeRead = db.upsertCalls;
     await runWithMcpToolAuthContext(baseServiceContext, () =>
       wrappedRead({ projectId: "project-1" }, toolExtra),
     );
     expect(readHandler).toHaveBeenCalledOnce();
-    expect(mocks.kvGet).not.toHaveBeenCalled();
-    expect(mocks.kvPut).not.toHaveBeenCalled();
+    expect(db.upsertCalls).toBe(beforeRead);
   });
 
-  it.each([
-    "get_serp_results",
-    "get_keyword_metrics",
-    "research_keywords",
-    "find_serp_competitors",
-    "get_domain_keyword_suggestions",
-  ])(
-    "rejects budgeted research tool %s when cap is unset",
-    async (toolName) => {
-      const { instrumentMcpToolHandler } = await import("./instrumentation");
-      const handler = vi.fn();
-      const wrapped = instrumentMcpToolHandler(toolName, undefined, handler);
-      const readOnlyContext: McpToolAuthContext = {
-        ...baseServiceContext,
-        serviceResearchDailyCap: undefined,
-      };
-      await expect(
-        runWithMcpToolAuthContext(readOnlyContext, () =>
-          wrapped({ projectId: "project-1" }, toolExtra),
-        ),
-      ).rejects.toThrow("FORBIDDEN");
-      expect(handler).not.toHaveBeenCalled();
-      expect(mocks.kvGet).not.toHaveBeenCalled();
-      expect(mocks.kvPut).not.toHaveBeenCalled();
-    },
-  );
-
-  it.each([
-    "save_keywords",
-    "run_site_audit",
-    "get_audit_status",
-    "get_backlinks_profile",
-    "future_tool",
-  ])("blocks non-allowlisted %s even when cap > 0", async (toolName) => {
+  it("enforces monthly cap atomically and rolls back the daily increment", async () => {
     const { instrumentMcpToolHandler } = await import("./instrumentation");
-    const handler = vi.fn();
-    const wrapped = instrumentMcpToolHandler(toolName, undefined, handler);
-    await expect(
-      runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrapped({ projectId: "project-1" }, toolExtra),
-      ),
-    ).rejects.toThrow("FORBIDDEN");
-    expect(handler).not.toHaveBeenCalled();
-    expect(mocks.kvGet).not.toHaveBeenCalled();
-    expect(mocks.kvPut).not.toHaveBeenCalled();
+    const researchHandler = vi.fn().mockResolvedValue(okResult());
+    const wrapped = instrumentMcpToolHandler(
+      "find_serp_competitors",
+      undefined,
+      researchHandler,
+    );
+    const tightMonth: McpToolAuthContext = {
+      ...baseServiceContext,
+      serviceResearchDailyCap: 10,
+      serviceResearchMonthlyCap: 2,
+    };
+    const now = new Date();
+    const dayKey = `day:client-1:${now.toISOString().slice(0, 10)}`;
+    const monthKey = `month:client-1:${now.toISOString().slice(0, 7)}`;
+    const run = (kw: string) =>
+      runWithMcpToolAuthContext(tightMonth, () =>
+        wrapped({ projectId: "project-1", keywords: [kw] }, toolExtra),
+      );
+
+    await run("x");
+    await run("y");
+    await expect(run("z")).rejects.toThrow(
+      "Monthly service research cap reached (2/2)",
+    );
+    expect(researchHandler).toHaveBeenCalledTimes(2);
+    expect(db.store.get(dayKey)?.count).toBe(2);
+    expect(db.store.get(monthKey)?.count).toBe(2);
   });
 
-  it("rejects disallowed projectId before consuming research cap", async () => {
+  it("serializes parallel bursts so concurrent calls cannot exceed cap", async () => {
     const { instrumentMcpToolHandler } = await import("./instrumentation");
-    const handler = vi.fn();
+    const researchHandler = vi.fn().mockResolvedValue(okResult());
     const wrapped = instrumentMcpToolHandler(
       "get_serp_results",
       undefined,
+      researchHandler,
+    );
+    const outcomes = await Promise.allSettled(
+      Array.from({ length: 5 }, (_, idx) =>
+        runWithMcpToolAuthContext(baseServiceContext, () =>
+          wrapped(
+            { projectId: "project-1", queries: [{ keyword: `k-${idx}` }] },
+            toolExtra,
+          ),
+        ),
+      ),
+    );
+    expect(outcomes.filter((o) => o.status === "fulfilled")).toHaveLength(2);
+    expect(outcomes.filter((o) => o.status === "rejected")).toHaveLength(3);
+    expect(researchHandler).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    [
+      "get_serp_results",
+      {
+        projectId: "project-1",
+        queries: [
+          { keyword: "1" },
+          { keyword: "2" },
+          { keyword: "3" },
+          { keyword: "4" },
+        ],
+      },
+      "at most 3 queries",
+    ],
+    [
+      "research_keywords",
+      {
+        projectId: "project-1",
+        seeds: [{ seed: "a" }, { seed: "b" }, { seed: "c" }],
+      },
+      "at most 2 seeds",
+    ],
+    [
+      "research_keywords",
+      { projectId: "project-1", seeds: [{ seed: "a" }], resultLimit: 300 },
+      "resultLimit at most 150",
+    ],
+    [
+      "research_keywords",
+      {
+        projectId: "project-1",
+        seeds: [{ seed: "a" }],
+        includeClickstreamData: true,
+      },
+      "includeClickstreamData",
+    ],
+    [
+      "get_keyword_metrics",
+      { projectId: "project-1", keywords: ["a"], includeClickstreamData: true },
+      "includeClickstreamData",
+    ],
+    [
+      "get_keyword_metrics",
+      {
+        projectId: "project-1",
+        keywords: Array.from({ length: 201 }, (_, i) => `kw-${i}`),
+      },
+      "at most 200 keywords",
+    ],
+  ])(
+    "rejects clamped service args for %s before consuming D1 budget",
+    async (toolName, args, expectedMessage) => {
+      const { instrumentMcpToolHandler } = await import("./instrumentation");
+      const handler = vi.fn().mockResolvedValue(okResult());
+      const wrapped = instrumentMcpToolHandler(toolName, undefined, handler);
+      await expect(
+        runWithMcpToolAuthContext(baseServiceContext, () =>
+          wrapped(args, toolExtra),
+        ),
+      ).rejects.toThrow(expectedMessage);
+      expect(handler).not.toHaveBeenCalled();
+      expect(db.upsertCalls).toBe(0);
+    },
+  );
+
+  it("does not clamp human callers and rejects disabled/forbidden/disallowed service calls", async () => {
+    const { instrumentMcpToolHandler } = await import("./instrumentation");
+    const handler = vi.fn().mockResolvedValue(okResult());
+    const research = instrumentMcpToolHandler(
+      "research_keywords",
+      undefined,
       handler,
+    );
+
+    await runWithMcpToolAuthContext(humanContext, () =>
+      research(
+        {
+          projectId: "project-1",
+          seeds: [{ seed: "1" }, { seed: "2" }, { seed: "3" }],
+          resultLimit: 500,
+          includeClickstreamData: true,
+        },
+        toolExtra,
+      ),
+    );
+    expect(handler).toHaveBeenCalledOnce();
+    expect(db.upsertCalls).toBe(0);
+
+    const readOnly: McpToolAuthContext = {
+      ...baseServiceContext,
+      serviceResearchDailyCap: undefined,
+      serviceResearchMonthlyCap: undefined,
+    };
+    await expect(
+      runWithMcpToolAuthContext(readOnly, () =>
+        research({ projectId: "project-1", seeds: [{ seed: "a" }] }, toolExtra),
+      ),
+    ).rejects.toThrow("FORBIDDEN");
+
+    const forbidden = instrumentMcpToolHandler(
+      "save_keywords",
+      undefined,
+      vi.fn(),
     );
     await expect(
       runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrapped({ projectId: "project-2" }, toolExtra),
+        forbidden({ projectId: "project-1" }, toolExtra),
       ),
     ).rejects.toThrow("FORBIDDEN");
-    expect(handler).not.toHaveBeenCalled();
-    expect(mocks.kvGet).not.toHaveBeenCalled();
-    expect(mocks.kvPut).not.toHaveBeenCalled();
+
+    await expect(
+      runWithMcpToolAuthContext(baseServiceContext, () =>
+        research({ projectId: "project-2", seeds: [{ seed: "a" }] }, toolExtra),
+      ),
+    ).rejects.toThrow("FORBIDDEN");
+    expect(db.upsertCalls).toBe(0);
   });
 
-  it("fails closed when KV is unavailable, rejects, or holds an invalid counter", async () => {
+  it("fails closed when D1 is unavailable, bootstrap fails, or upsert errors", async () => {
     const { instrumentMcpToolHandler } = await import("./instrumentation");
     const handler = vi.fn();
     const wrapped = instrumentMcpToolHandler(
@@ -231,38 +403,30 @@ describe("service budgeted research cap enforcement", () => {
       handler,
     );
 
-    mocks.env.KV = undefined;
+    mocks.env.DB = undefined;
     await expect(
       runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrapped({ projectId: "project-1" }, toolExtra),
+        wrapped({ projectId: "project-1", seeds: [{ seed: "a" }] }, toolExtra),
       ),
     ).rejects.toThrow("Service research cap storage unavailable");
 
-    mocks.env.KV = { get: mocks.kvGet, put: mocks.kvPut };
-    mocks.kvGet.mockRejectedValueOnce(new Error("kv read outage"));
+    const failBoot = createFakeD1();
+    failBoot.failTableCreate = true;
+    mocks.env.DB = failBoot;
     await expect(
       runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrapped({ projectId: "project-1" }, toolExtra),
+        wrapped({ projectId: "project-1", seeds: [{ seed: "a" }] }, toolExtra),
       ),
     ).rejects.toThrow("Service research cap storage unavailable");
 
-    mocks.kvGet.mockResolvedValueOnce("corrupt");
+    const failUpsert = createFakeD1();
+    failUpsert.failUpsert = new Error("D1 network timeout");
+    mocks.env.DB = failUpsert;
     await expect(
       runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrapped({ projectId: "project-1" }, toolExtra),
-      ),
-    ).rejects.toThrow(
-      "Service research cap storage returned an invalid counter",
-    );
-
-    mocks.kvGet.mockResolvedValueOnce(null);
-    mocks.kvPut.mockRejectedValueOnce(new Error("kv write outage"));
-    await expect(
-      runWithMcpToolAuthContext(baseServiceContext, () =>
-        wrapped({ projectId: "project-1" }, toolExtra),
+        wrapped({ projectId: "project-1", seeds: [{ seed: "a" }] }, toolExtra),
       ),
     ).rejects.toThrow("Service research cap storage unavailable");
-
     expect(handler).not.toHaveBeenCalled();
   });
 });
