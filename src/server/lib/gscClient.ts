@@ -38,7 +38,7 @@ export type GscSearchAnalyticsRow = {
   clicks: number;
   impressions: number;
   ctr: number;
-  position: number;
+  position?: number;
 };
 
 export type GscDimensionFilter = {
@@ -58,6 +58,7 @@ export type GscSearchAnalyticsRequest = {
   rowLimit?: number;
   startRow?: number;
   type?: string;
+  scope?: "overall" | "generativeAi";
   dataState?: string;
   aggregationType?: string;
 };

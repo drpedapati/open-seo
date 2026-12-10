@@ -272,6 +272,70 @@ describe("search console MCP tools", () => {
     expect(result.structuredContent).toMatchObject({ ok: true });
   });
 
+  it("rejects query dimension/filter and unsupported search types under generativeAi scope", async () => {
+    const { getSearchConsolePerformanceTool } =
+      await import("./search-console-tools");
+
+    const badDim = await getSearchConsolePerformanceTool.handler(
+      { projectId: "project_1", scope: "generativeAi", dimensions: ["query"] },
+      toolExtra,
+    );
+    expect(badDim.structuredContent).toMatchObject({
+      ok: false,
+      reason: "invalid_request",
+    });
+
+    const badType = await getSearchConsolePerformanceTool.handler(
+      { projectId: "project_1", scope: "generativeAi", type: "image" },
+      toolExtra,
+    );
+    expect(badType.structuredContent).toMatchObject({
+      ok: false,
+      reason: "invalid_request",
+    });
+    expect(mocks.GscService.getPerformance).not.toHaveBeenCalled();
+  });
+
+  it("formats generativeAi rows without position column and accepts omitted position", async () => {
+    mocks.GscService.getPerformance.mockResolvedValue({
+      siteUrl: "sc-domain:example.com",
+      connectedBy: "alice@example.com",
+      request: {
+        startDate: "2026-11-01",
+        endDate: "2026-11-28",
+        dimensions: ["page"],
+        scope: "generativeAi",
+        type: "web",
+        rowLimit: 1000,
+      },
+      rows: [
+        {
+          keys: ["https://example.com/guide"],
+          clicks: 12,
+          impressions: 240,
+          ctr: 0.05,
+        },
+      ],
+    });
+    const { getSearchConsolePerformanceTool } =
+      await import("./search-console-tools");
+
+    const result = await getSearchConsolePerformanceTool.handler(
+      { projectId: "project_1", scope: "generativeAi" },
+      toolExtra,
+    );
+
+    expect(result.structuredContent).toMatchObject({
+      ok: true,
+      scope: "generativeAi",
+      dimensions: ["page"],
+      rowCount: 1,
+    });
+    const first = result.content[0];
+    expect(first.type === "text" && first.text).toContain("scope:generativeAi");
+    expect(first.type === "text" && first.text).not.toContain("position");
+  });
+
   it("inspects multiple URLs and reports partial failures inline", async () => {
     mocks.GscService.inspectUrls.mockResolvedValue({
       siteUrl: "sc-domain:example.com",

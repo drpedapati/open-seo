@@ -113,4 +113,24 @@ describe("buildSearchAnalyticsRequest", () => {
         .startRow,
     ).toBe(1000);
   });
+
+  it("defaults dimensions to ['page'] and forwards scope for generativeAi", () => {
+    const request = buildSearchAnalyticsRequest(
+      { projectId: "p1", scope: "generativeAi", type: "webMultimodal" },
+      TODAY,
+    );
+    expect(request.scope).toBe("generativeAi");
+    expect(request.dimensions).toEqual(["page"]);
+    expect(request.type).toBe("webMultimodal");
+  });
+
+  it("omits scope when unset or overall", () => {
+    expect(
+      buildSearchAnalyticsRequest({ projectId: "p1", scope: "overall" }, TODAY)
+        .scope,
+    ).toBeUndefined();
+    expect(
+      buildSearchAnalyticsRequest({ projectId: "p1" }, TODAY).scope,
+    ).toBeUndefined();
+  });
 });

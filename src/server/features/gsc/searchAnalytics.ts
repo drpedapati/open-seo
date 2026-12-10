@@ -17,10 +17,17 @@ export const GSC_FILTER_OPERATORS = [
 ] as const;
 export const GSC_SEARCH_TYPES = [
   "web",
+  "webMultimodal",
   "image",
   "video",
   "news",
   "googleNews",
+  "discover",
+] as const;
+export const GSC_SCOPES = ["overall", "generativeAi"] as const;
+export const GSC_GENERATIVE_AI_SEARCH_TYPES = [
+  "web",
+  "webMultimodal",
   "discover",
 ] as const;
 export const GSC_DATE_RANGES = [
@@ -43,6 +50,7 @@ const GSC_DATA_LAG_DAYS = 3;
 export type GscDimension = (typeof GSC_DIMENSIONS)[number];
 type GscFilterOperator = (typeof GSC_FILTER_OPERATORS)[number];
 export type GscSearchType = (typeof GSC_SEARCH_TYPES)[number];
+export type GscScope = (typeof GSC_SCOPES)[number];
 export type GscDateRange = (typeof GSC_DATE_RANGES)[number];
 
 export type GscPerformanceFilter = {
@@ -61,6 +69,7 @@ export type GscPerformanceInput = {
   rowLimit?: number;
   startRow?: number;
   type?: GscSearchType;
+  scope?: GscScope;
   dataState?: "all" | "final";
 };
 
@@ -135,13 +144,15 @@ export function buildSearchAnalyticsRequest(
   today: Date = new Date(),
 ): GscSearchAnalyticsRequest {
   const { startDate, endDate } = resolveDateRange(input, today);
+  const defaultDimensions: GscDimension[] =
+    input.scope === "generativeAi" ? ["page"] : ["query"];
   const request: GscSearchAnalyticsRequest = {
     startDate,
     endDate,
     dimensions:
       input.dimensions && input.dimensions.length > 0
         ? input.dimensions
-        : ["query"],
+        : defaultDimensions,
     rowLimit: clamp(
       input.rowLimit ?? GSC_DEFAULT_ROW_LIMIT,
       1,
@@ -150,6 +161,9 @@ export function buildSearchAnalyticsRequest(
     type: input.type ?? "web",
     dataState: input.dataState ?? "all",
   };
+  if (input.scope === "generativeAi") {
+    request.scope = "generativeAi";
+  }
   if (input.startRow && input.startRow > 0) {
     request.startRow = input.startRow;
   }
