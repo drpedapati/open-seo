@@ -46,7 +46,7 @@ export function sumSearchTotals(
   for (const row of rows) {
     clicks += row.clicks;
     impressions += row.impressions;
-    weightedPosition += row.position * row.impressions;
+    weightedPosition += (row.position ?? 0) * row.impressions;
   }
   return {
     clicks,
@@ -69,7 +69,7 @@ export function toDimensionRows(
       clicks: row.clicks,
       impressions: row.impressions,
       ctr: row.ctr,
-      position: row.position,
+      position: row.position ?? 0,
     });
   }
   return output;
@@ -94,12 +94,12 @@ export function buildStrikingDistanceRows(
     const page = row.keys?.[1];
     if (!query || !page) continue;
 
+    const position = row.position ?? 0;
     const current = topPageByQuery.get(query);
     const isBetter =
       !current ||
-      row.position < current.position ||
-      (row.position === current.position &&
-        row.impressions > current.impressions);
+      position < current.position ||
+      (position === current.position && row.impressions > current.impressions);
     if (!isBetter) continue;
 
     topPageByQuery.set(query, {
@@ -107,7 +107,7 @@ export function buildStrikingDistanceRows(
       page,
       clicks: row.clicks,
       impressions: row.impressions,
-      position: row.position,
+      position,
     });
   }
 

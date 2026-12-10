@@ -18,7 +18,9 @@ import {
   GSC_DEFAULT_ROW_LIMIT,
   GSC_DIMENSIONS,
   GSC_FILTER_OPERATORS,
+  GSC_GENERATIVE_AI_SEARCH_TYPES,
   GSC_MAX_ROW_LIMIT,
+  GSC_SCOPES,
   GSC_SEARCH_TYPES,
   type GscPerformanceInput,
 } from "@/server/features/gsc/searchAnalytics";
@@ -32,10 +34,10 @@ type GscPerfRow = {
   clicks: number;
   impressions: number;
   ctr: number;
-  position: number;
+  position?: number;
 };
 
-const GSC_PERF_COLUMNS: McpTableColumn<GscPerfRow>[] = [
+const GSC_PERF_BASE_COLUMNS: McpTableColumn<GscPerfRow>[] = [
   { header: "key", value: (row) => row.keys?.join(" / ") ?? "(total)" },
   { header: "clicks", value: (row) => row.clicks },
   { header: "impressions", value: (row) => row.impressions },
@@ -45,6 +47,10 @@ const GSC_PERF_COLUMNS: McpTableColumn<GscPerfRow>[] = [
     format: (value) =>
       typeof value === "number" ? `${(value * 100).toFixed(1)}%` : "—",
   },
+];
+
+const GSC_PERF_COLUMNS: McpTableColumn<GscPerfRow>[] = [
+  ...GSC_PERF_BASE_COLUMNS,
   {
     header: "position",
     value: (row) => row.position,
@@ -168,7 +174,15 @@ const perfInputSchema = {
   type: z
     .enum(GSC_SEARCH_TYPES)
     .optional()
-    .describe("Search type (default web)."),
+    .describe(
+      "Search type (default web). generativeAi scope supports web, webMultimodal, and discover.",
+    ),
+  scope: z
+    .enum(GSC_SCOPES)
+    .optional()
+    .describe(
+      "Search Analytics scope: 'overall' (default) or 'generativeAi' (AI Overviews / AI Mode; omits query and position, defaults dimensions to ['page']).",
+    ),
   dataState: z
     .enum(["all", "final"])
     .optional()
@@ -192,6 +206,7 @@ export const getSearchConsolePerformanceTool = {
       siteUrl: z.string().optional(),
       startDate: z.string().optional(),
       endDate: z.string().optional(),
+      scope: z.enum(GSC_SCOPES).optional(),
       dimensions: z.array(z.string()).optional(),
       rowCount: z.number().optional(),
       rows: z
@@ -202,7 +217,7 @@ export const getSearchConsolePerformanceTool = {
               clicks: z.number(),
               impressions: z.number(),
               ctr: z.number(),
-              position: z.number(),
+              position: z.number().optional(),
             })
             .passthrough(),
         )
@@ -249,25 +264,51 @@ export const getSearchConsolePerformanceTool = {
         "Provide both startDate and endDate, or neither (use dateRange instead).",
       );
     }
+    if (args.scope === "generativeAi") {
+      if (
+        args.dimensions?.includes("query") ||
+        args.filters?.some((f) => f.dimension === "query")
+      ) {
+        return invalidRequest(
+          meta,
+          "Google Search Console's generativeAi scope excludes query-level breakdowns and filters. Use dimensions such as ['page'], ['date'], ['country'], or ['device'].",
+        );
+      }
+      const requestedType = args.type ?? "web";
+      if (
+        !(GSC_GENERATIVE_AI_SEARCH_TYPES as readonly string[]).includes(
+          requestedType,
+        )
+      ) {
+        return invalidRequest(
+          meta,
+          `generativeAi scope supports search types ${GSC_GENERATIVE_AI_SEARCH_TYPES.join(", ")} (got '${requestedType}').`,
+        );
+      }
+    }
 
     try {
       const result = await GscService.getPerformance(
         args satisfies GscPerformanceInput,
       );
-      const dimensions = result.request.dimensions ?? ["query"];
+      const isGenerativeAi = result.request.scope === "generativeAi";
+      const dimensions =
+        result.request.dimensions ?? (isGenerativeAi ? ["page"] : ["query"]);
       // rowLimit is clamped to the agent cap in buildSearchAnalyticsRequest, so
       // result.rows is already <= the cap — every count below reflects what we return.
       const rows = result.rows;
       const requestedLimit = result.request.rowLimit ?? GSC_DEFAULT_ROW_LIMIT;
       const hasMore = rows.length >= requestedLimit;
       const nextStartRow = (result.request.startRow ?? 0) + rows.length;
+      const scopeLabel = isGenerativeAi ? " · scope:generativeAi" : "";
 
       const header =
-        `${result.siteUrl} · ${dimensions.join("+")} · ${result.request.startDate}→${result.request.endDate} · ` +
+        `${result.siteUrl} · ${dimensions.join("+")}${scopeLabel} · ${result.request.startDate}→${result.request.endDate} · ` +
         `${rows.length} row${rows.length === 1 ? "" : "s"}${hasMore ? " (more available — paginate with startRow)" : ""}`;
+      const columns = isGenerativeAi ? GSC_PERF_BASE_COLUMNS : GSC_PERF_COLUMNS;
       const text =
         rows.length > 0
-          ? `${header}\n${formatMcpTable(rows, GSC_PERF_COLUMNS)}`
+          ? `${header}\n${formatMcpTable(rows, columns)}`
           : `${header}\nNo rows for this query/date range.`;
 
       return mcpResponse({
@@ -278,6 +319,7 @@ export const getSearchConsolePerformanceTool = {
           siteUrl: result.siteUrl,
           startDate: result.request.startDate,
           endDate: result.request.endDate,
+          ...(isGenerativeAi ? { scope: "generativeAi" as const } : {}),
           dimensions,
           rowCount: rows.length,
           rows,
